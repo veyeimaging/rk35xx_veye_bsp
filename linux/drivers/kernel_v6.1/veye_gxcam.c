@@ -31,6 +31,10 @@
 #include <linux/of_gpio.h>
 
 /*
+	v1.1.0:
+	Support VideoModeCap register to detect camera mode:
+	- Bit0: ROI mode, dynamically configure resolution via ROI registers.
+	- Bit1: Preset VideoMode mode, enumerate preset video modes.
 	v1.0.2:
 	rename trigger_mode-->work_mode.
 	v1.0.1:
@@ -39,7 +43,7 @@
 	first release version
 */
 
-#define DRIVER_VERSION			KERNEL_VERSION(1, 0x00, 0x02) 
+#define DRIVER_VERSION			KERNEL_VERSION(1, 1, 0x00) 
 
 #define gxcam_NAME			"gxcam"
 
@@ -124,6 +128,8 @@ enum enum_v4l2_ctrls_index{
 	CID_VEYE_GX_SOFT_TRGONE,
 	CID_VEYE_GX_SYNC_ROLE,
 	CID_VEYE_GX_FRAME_RATE,
+	CID_VEYE_GX_ROI_X,
+	CID_VEYE_GX_ROI_Y,
 	GXCAM_MAX_CTRLS,
 };
 
@@ -159,6 +165,18 @@ struct gxcam {
     u32 mipi_datarate;
 	u8 camera_model[32];
 	u64 pixelrate;
+
+	/* Camera mode: VideoMode or ROI */
+	u32 cam_mode;
+
+	/* ROI mode fields */
+	u32 max_width;
+	u32 max_height;
+	u32 min_width;
+	u32 min_height;
+	struct v4l2_rect roi;
+	u32 max_fps;
+	struct v4l2_ctrl *frmrate;
 	
 	struct v4l2_ctrl_handler ctrl_handler;
     struct v4l2_ctrl *ctrls[GXCAM_MAX_CTRLS];
@@ -406,6 +424,98 @@ static int gxcam_get_wh(struct gxcam *gxcam)
 	return 0;
 }
 
+static int gxcam_read_videomodecap(struct gxcam *gxcam)
+{
+	u32 videomodecap = 0;
+	struct i2c_client *client = gxcam->client;
+	gxcam_read_d(client, VideoModeCap, &videomodecap);
+	if (videomodecap & GXCAM_VIDEOMODECAP_BIT_ROI) {
+		gxcam->cam_mode = GXCAM_MODE_ROI;
+	} else {
+		gxcam->cam_mode = GXCAM_MODE_VIDEOMODE;
+	}
+	dev_info(&client->dev, "VideoModeCap: 0x%x, cam_mode: %d\n",
+			 videomodecap, gxcam->cam_mode);
+	return 0;
+}
+
+static int gxcam_init_roi_mode(struct gxcam *gxcam)
+{
+	struct i2c_client *client = gxcam->client;
+	u32 fps_reg;
+
+	gxcam_read_d(client, Sensor_Width, &gxcam->max_width);
+	gxcam_read_d(client, Sensor_Height, &gxcam->max_height);
+	gxcam_read_d(client, MIN_ROI_Width, &gxcam->min_width);
+	gxcam_read_d(client, MIN_ROI_Height, &gxcam->min_height);
+	gxcam_read_d(client, ROI_Offset_X, &gxcam->roi.left);
+	gxcam_read_d(client, ROI_Offset_Y, &gxcam->roi.top);
+	gxcam_read_d(client, ROI_Width, &gxcam->roi.width);
+	gxcam_read_d(client, ROI_Height, &gxcam->roi.height);
+	gxcam_read_d(client, MaxFrame_Rate, &fps_reg);
+	gxcam->max_fps = fps_reg / 10000;
+	gxcam->current_width = gxcam->roi.width;
+	gxcam->current_height = gxcam->roi.height;
+
+	v4l2_dbg(1, debug, client, "%s: max %dx%d min %dx%d roi %dx%d max_fps %d\n",
+			 __func__, gxcam->max_width, gxcam->max_height,
+			 gxcam->min_width, gxcam->min_height,
+			 gxcam->roi.width, gxcam->roi.height, gxcam->max_fps);
+	return 0;
+}
+
+static int gxcam_setroi(struct gxcam *gxcam)
+{
+	struct i2c_client *client = gxcam->client;
+	u32 fps_reg;
+
+	v4l2_dbg(1, debug, client, "%s:set roi(%d,%d,%d,%d)\n",
+			 __func__, gxcam->roi.left, gxcam->roi.top,
+			 gxcam->roi.width, gxcam->roi.height);
+	gxcam_write(client, ROI_Offset_X, gxcam->roi.left);
+	msleep(1);
+	gxcam_write(client, ROI_Offset_Y, gxcam->roi.top);
+	msleep(1);
+	gxcam_write(client, ROI_Width, gxcam->roi.width);
+	msleep(1);
+	gxcam_write(client, ROI_Height, gxcam->roi.height);
+	msleep(8);
+	gxcam_read_d(client, MaxFrame_Rate, &fps_reg);
+	gxcam->max_fps = fps_reg / 10000;
+	gxcam_read_d(client, Framerate_ex, &fps_reg);
+	gxcam->cur_fps = fps_reg / 10000;
+	gxcam->current_width = gxcam->roi.width;
+	gxcam->current_height = gxcam->roi.height;
+	if (gxcam->frmrate)
+		v4l2_ctrl_modify_range(gxcam->frmrate, 1, gxcam->max_fps, 1, gxcam->cur_fps);
+	return 0;
+}
+
+static int gxcam_set_selection(struct v4l2_subdev *sd,
+		struct v4l2_subdev_state *sd_state,
+		struct v4l2_subdev_selection *sel)
+{
+	struct gxcam *gxcam = to_gxcam(sd);
+	VEYE_TRACE
+	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP:
+		gxcam->roi.left = clamp(rounddown(sel->r.left, GXCAM_ROI_W_ALIGN),
+					0U, gxcam->max_width - gxcam->min_width);
+		gxcam->roi.top = clamp(rounddown(sel->r.top, GXCAM_ROI_H_ALIGN),
+					0U, gxcam->max_height - gxcam->min_height);
+		gxcam->roi.width = clamp(rounddown(sel->r.width, GXCAM_ROI_W_ALIGN),
+					gxcam->min_width, gxcam->max_width);
+		gxcam->roi.height = clamp(rounddown(sel->r.height, GXCAM_ROI_H_ALIGN),
+					gxcam->min_height, gxcam->max_height);
+		gxcam_setroi(gxcam);
+		break;
+	default:
+		return -EINVAL;
+	}
+	v4l2_dbg(1, debug, sd, "%s: target %d\n", __func__, V4L2_SEL_TGT_CROP);
+	return 0;
+}
+
 static int gxcam_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 {
 	int ret;
@@ -470,6 +580,18 @@ static int gxcam_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_VEYE_GX_SYNC_ROLE:
 		ret = gxcam_write(client, Sync_Role,ctrl->val);
+		break;
+	case V4L2_CID_VEYE_GX_ROI_X:
+		gxcam->roi.left = rounddown(ctrl->val, GXCAM_ROI_W_ALIGN);
+		v4l2_dbg(1, debug, client, "set roi_x %d round to %d.\n",
+			 ctrl->val, gxcam->roi.left);
+		ret = 0;
+		break;
+	case V4L2_CID_VEYE_GX_ROI_Y:
+		gxcam->roi.top = rounddown(ctrl->val, GXCAM_ROI_H_ALIGN);
+		v4l2_dbg(1, debug, client, "set roi_y %d round to %d.\n",
+			 ctrl->val, gxcam->roi.top);
+		ret = 0;
 		break;
 
 	default:
@@ -571,6 +693,28 @@ static struct v4l2_ctrl_config gxcam_v4l2_ctrls[] = {
 		.step = 1,
 		.flags = V4L2_CTRL_FLAG_VOLATILE|V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
 	},
+	{
+		.ops = &gxcam_ctrl_ops,
+		.id = V4L2_CID_VEYE_GX_ROI_X,
+		.name = "roi_x",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.def = 0,
+		.min = 0,
+		.max = 0, /* to read from camera */
+		.step = GXCAM_ROI_W_ALIGN,
+		.flags = 0,
+	},
+	{
+		.ops = &gxcam_ctrl_ops,
+		.id = V4L2_CID_VEYE_GX_ROI_Y,
+		.name = "roi_y",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.def = 0,
+		.min = 0,
+		.max = 0, /* to read from camera */
+		.step = GXCAM_ROI_H_ALIGN,
+		.flags = 0,
+	},
 };
 
 //grab some ctrls while streaming
@@ -584,6 +728,12 @@ static void gxcam_v4l2_ctrl_grab(struct gxcam *gxcam, bool grabbed)
         v4l2_ctrl_grab(gxcam->ctrls[CID_VEYE_GX_FRAME_RATE], grabbed);
     if (gxcam->ctrls[CID_VEYE_GX_SYNC_ROLE])
         v4l2_ctrl_grab(gxcam->ctrls[CID_VEYE_GX_SYNC_ROLE], grabbed);
+    if (gxcam->cam_mode == GXCAM_MODE_ROI) {
+		if (gxcam->ctrls[CID_VEYE_GX_ROI_X])
+			v4l2_ctrl_grab(gxcam->ctrls[CID_VEYE_GX_ROI_X], grabbed);
+		if (gxcam->ctrls[CID_VEYE_GX_ROI_Y])
+			v4l2_ctrl_grab(gxcam->ctrls[CID_VEYE_GX_ROI_Y], grabbed);
+	}
 }
 
 static void gxcam_v4l2_ctrl_init(struct gxcam *gxcam)
@@ -617,6 +767,18 @@ static void gxcam_v4l2_ctrl_init(struct gxcam *gxcam)
                 v4l2_dbg(1, debug, gxcam->client, "%s:default framerate %lld , max fps %lld \n", __func__, \
                     gxcam_v4l2_ctrls[i].def,gxcam_v4l2_ctrls[i].max);
             break;
+			case V4L2_CID_VEYE_GX_ROI_X:
+				if (gxcam->cam_mode == GXCAM_MODE_ROI) {
+					gxcam_v4l2_ctrls[i].max = gxcam->max_width - gxcam->min_width;
+					gxcam_v4l2_ctrls[i].def = gxcam->roi.left;
+				}
+				break;
+			case V4L2_CID_VEYE_GX_ROI_Y:
+				if (gxcam->cam_mode == GXCAM_MODE_ROI) {
+					gxcam_v4l2_ctrls[i].max = gxcam->max_height - gxcam->min_height;
+					gxcam_v4l2_ctrls[i].def = gxcam->roi.top;
+				}
+				break;
 
 			case V4L2_CID_PIXEL_RATE:
 				if(gxcam->pixelrate != 0){
@@ -682,6 +844,13 @@ static int gxcam_csi2_enum_framesizes(
 			 __func__, fse->code, fse->index);
 
 	if (fse->pad == IMAGE_PAD) {
+		if (gxcam->cam_mode == GXCAM_MODE_ROI) {
+			if (fse->index != 0)
+				return -EINVAL;
+			fse->min_width = fse->max_width = gxcam->roi.width;
+			fse->min_height = fse->max_height = gxcam->roi.height;
+			return 0;
+		}
 		if (fse->index >= gxcam->num_imgmodes)
 			return -EINVAL;
 		if (fse->code == gxcam->supported_formats[gxcam->current_format_idx].mbus_code) {
@@ -769,8 +938,13 @@ static int gxcam_csi2_get_fmt(struct v4l2_subdev *sd,
         } else {
     	if (format->pad == IMAGE_PAD) {
     		current_format = &gxcam->supported_formats[gxcam->current_format_idx];
-    		format->format.width = gxcam->imgmode_list[gxcam->current_imgmode_idx].width;
-    		format->format.height = gxcam->imgmode_list[gxcam->current_imgmode_idx].height;
+    		if (gxcam->cam_mode == GXCAM_MODE_ROI) {
+    			format->format.width = gxcam->roi.width;
+    			format->format.height = gxcam->roi.height;
+    		} else {
+    			format->format.width = gxcam->imgmode_list[gxcam->current_imgmode_idx].width;
+    			format->format.height = gxcam->imgmode_list[gxcam->current_imgmode_idx].height;
+    		}
             
     		format->format.code = current_format->mbus_code;
     		format->format.field = V4L2_FIELD_NONE;
@@ -899,16 +1073,25 @@ static int gxcam_csi2_set_fmt(struct v4l2_subdev *sd,
 			//print
 			v4l2_dbg(1, debug, sd, "%s: set Pixel_Format = (0x%X)\n",
 					 __func__, new_format->data_type);
-			//set image mode according to width and height
-			for (i = 0; i < gxcam->num_imgmodes; i++) {
-				if (format->format.width ==
-				    gxcam->imgmode_list[i].width &&
-				    format->format.height ==
-				    gxcam->imgmode_list[i].height) {
-					gxcam->current_imgmode_idx = i;
-					//write registers to set image mode
-					gxcam_write(gxcam->client, Video_Mode,i);
-					break;
+			if (gxcam->cam_mode == GXCAM_MODE_ROI) {
+				struct v4l2_subdev_selection sel;
+				gxcam->roi.width = format->format.width;
+				gxcam->roi.height = format->format.height;
+				sel.target = V4L2_SEL_TGT_CROP;
+				sel.r = gxcam->roi;
+				gxcam_set_selection(sd, NULL, &sel);
+			} else {
+				//set image mode according to width and height
+				for (i = 0; i < gxcam->num_imgmodes; i++) {
+					if (format->format.width ==
+					    gxcam->imgmode_list[i].width &&
+					    format->format.height ==
+					    gxcam->imgmode_list[i].height) {
+						gxcam->current_imgmode_idx = i;
+						//write registers to set image mode
+						gxcam_write(gxcam->client, Video_Mode,i);
+						break;
+					}
 				}
 			}
 			//set roi
@@ -1332,7 +1515,11 @@ static int gxcam_enum_frame_interval(struct v4l2_subdev *sd,
     fie->width = gxcam->current_width;
 	fie->height = gxcam->current_height;
     fract_fps.numerator = 10000;
-    fract_fps.denominator = gxcam->imgmode_list[gxcam->current_imgmode_idx].maxfps *10000;
+	if (gxcam->cam_mode == GXCAM_MODE_ROI) {
+		fract_fps.denominator = gxcam->max_fps * 10000;
+	} else {
+		fract_fps.denominator = gxcam->imgmode_list[gxcam->current_imgmode_idx].maxfps * 10000;
+	}
     fie->interval = fract_fps;
 	mutex_unlock(&gxcam->mutex);
 	return 0;
@@ -1348,8 +1535,13 @@ static int gxcam_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 //		v4l2_subdev_state_get_format(fh->pad, METADATA_PAD);
     struct v4l2_rect *try_crop;
 	/* Initialize try_fmt */
-	try_fmt->width = gxcam->imgmode_list[gxcam->current_imgmode_idx].width;
-	try_fmt->height = gxcam->imgmode_list[gxcam->current_imgmode_idx].height;
+	if (gxcam->cam_mode == GXCAM_MODE_ROI) {
+		try_fmt->width = gxcam->max_width;
+		try_fmt->height = gxcam->max_height;
+	} else {
+		try_fmt->width = gxcam->imgmode_list[gxcam->current_imgmode_idx].width;
+		try_fmt->height = gxcam->imgmode_list[gxcam->current_imgmode_idx].height;
+	}
 	try_fmt->code = gxcam->supported_formats[0].mbus_code;
 	try_fmt->field = V4L2_FIELD_NONE;
 
@@ -1363,8 +1555,13 @@ static int gxcam_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 	try_crop = v4l2_subdev_get_try_crop(sd, fh->state, 0);
 	try_crop->top = 0;
 	try_crop->left = 0;
-	try_crop->width = gxcam->imgmode_list[gxcam->current_imgmode_idx].width;
-	try_crop->height = gxcam->imgmode_list[gxcam->current_imgmode_idx].height;
+	if (gxcam->cam_mode == GXCAM_MODE_ROI) {
+		try_crop->width = gxcam->max_width;
+		try_crop->height = gxcam->max_height;
+	} else {
+		try_crop->width = gxcam->imgmode_list[gxcam->current_imgmode_idx].width;
+		try_crop->height = gxcam->imgmode_list[gxcam->current_imgmode_idx].height;
+	}
     
 	return 0;
 }
@@ -1398,7 +1595,7 @@ static const struct v4l2_subdev_pad_ops gxcam_pad_ops = {
 	.set_fmt = gxcam_csi2_set_fmt,
 	.enum_frame_size = gxcam_csi2_enum_framesizes,
     //.get_selection = gxcam_get_selection,
-	//.set_selection = gxcam_set_selection,
+	.set_selection = gxcam_set_selection,
 	.get_mbus_config = gxcam_g_mbus_config,
 	.enum_frame_interval = gxcam_enum_frame_interval,
 
@@ -1474,6 +1671,9 @@ VEYE_TRACE
 			continue;
 		}
 		gxcam->ctrls[i] = ctrl;
+		if (gxcam->ctrls[i]->id == V4L2_CID_VEYE_GX_FRAME_RATE) {
+			gxcam->frmrate = gxcam->ctrls[i];
+		}
         dev_dbg(&client->dev, "init control %s success\n",gxcam_v4l2_ctrls[i].name);
 	}
     
@@ -1711,7 +1911,12 @@ static int gxcam_probe(struct i2c_client *client,
 		ret = -ENODEV;
 		goto error_power_off;
 	}
-	gxcam_enum_imgmode(gxcam);
+	gxcam_read_videomodecap(gxcam);
+	if (gxcam->cam_mode == GXCAM_MODE_VIDEOMODE) {
+		gxcam_enum_imgmode(gxcam);
+	} else {
+		gxcam_init_roi_mode(gxcam);
+	}
     gxcam_get_mipifeature(gxcam);
     /* Check the hardware configuration in device tree */
     if(gxcam_check_hwcfg(dev))

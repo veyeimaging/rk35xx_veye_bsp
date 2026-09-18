@@ -178,8 +178,8 @@
 #define V4L2_CID_VEYE_GX_SYNC_ROLE				(V4L2_CID_VEYE_GX_BASE + 4)
 #define V4L2_CID_VEYE_GX_FRAME_RATE				(V4L2_CID_VEYE_GX_BASE + 5)
 
-//#define V4L2_CID_VEYE_GX_ROI_X		        	(V4L2_CID_VEYE_GX_BASE + 5)
-//#define V4L2_CID_VEYE_GX_ROI_Y  				(V4L2_CID_VEYE_GX_BASE + 6)
+#define V4L2_CID_VEYE_GX_ROI_X		        	(V4L2_CID_VEYE_GX_BASE + 6)
+#define V4L2_CID_VEYE_GX_ROI_Y  				(V4L2_CID_VEYE_GX_BASE + 7)
 
 
 enum enum_WorkMode{
@@ -223,6 +223,18 @@ enum enum_ReadOutMode{
 #define GXCAM_MIPI_DATA_LANS 2
 
 #define GXCAM_DEF_FPS 60
+
+/* VideoModeCap register bit definitions */
+#define GXCAM_VIDEOMODECAP_BIT_ROI      (1 << 0)  /* Bit0: ROI mode */
+#define GXCAM_VIDEOMODECAP_BIT_VIDEOMODE (1 << 1) /* Bit1: Preset VideoMode */
+
+enum enum_GXCamMode {
+    GXCAM_MODE_VIDEOMODE = 0,
+    GXCAM_MODE_ROI = 1,
+};
+
+#define GXCAM_ROI_W_ALIGN  8U
+#define GXCAM_ROI_H_ALIGN  4U
 
 enum mipi_datatype {
     IMAGE_DT_YUV420_8 = 0x18,
