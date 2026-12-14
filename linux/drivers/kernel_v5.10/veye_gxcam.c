@@ -1383,7 +1383,7 @@ static void gxcam_get_mipifeature(struct gxcam *gxcam)
 	}
     gxcam_read_d(client, MIPI_DataRate, &mipi_datarate);
     if(mipi_datarate == 0xFFFFFFFF)
-        mipi_datarate = GXCAM_DEFAULT_LINK_FREQ;
+        mipi_datarate = GXCAM_DEFAULT_MIPI_DATARATE;
     else
         mipi_datarate *=1000;//register value is kbps
     

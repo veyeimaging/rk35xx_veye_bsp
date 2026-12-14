@@ -801,7 +801,8 @@ static int gxcam_g_mbus_config(struct v4l2_subdev *sd, unsigned int pad_id,
 	//      V4L2_MBUS_CSI2_CONTINUOUS_CLOCK;
 	config->type = V4L2_MBUS_CSI2_DPHY;
 	config->bus.mipi_csi2.num_data_lanes = gxcam->lane_num;
-
+	//discontinous mode by default
+	config->bus.mipi_csi2.flags |= V4L2_MBUS_CSI2_NONCONTINUOUS_CLOCK;
 	//config->flags = val;
     VEYE_TRACE
 	return 0;
